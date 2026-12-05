@@ -3,6 +3,7 @@
 import { useState, FormEvent } from 'react';
 import styles from '@/styles/SampleCapture.module.css';
 import { trackEvent } from '@/lib/analytics';
+import TurnstileWidget, { TURNSTILE_SITE_KEY } from '@/components/TurnstileWidget';
 
 // Same Cloudflare Worker (workers/newsletter, D1-backed) that EmailCapture posts to.
 const NEWSLETTER_ENDPOINT =
@@ -18,6 +19,8 @@ const SAMPLE_PDF = '/binder-sample.pdf';
 export default function SampleCapture() {
   const [email, setEmail] = useState('');
   const [honeypot, setHoneypot] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileReset, setTurnstileReset] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [message, setMessage] = useState('');
 
@@ -27,6 +30,12 @@ export default function SampleCapture() {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setStatus('error');
       setMessage('Enter a valid email address and the sample opens right here.');
+      return;
+    }
+
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
+      setStatus('error');
+      setMessage('One moment while we check your browser, then try again.');
       return;
     }
 
@@ -41,6 +50,7 @@ export default function SampleCapture() {
           email,
           source: '/shop-sample',
           website: honeypot,
+          turnstileToken,
         }),
       });
       if (!response.ok) {
@@ -54,6 +64,8 @@ export default function SampleCapture() {
       setStatus('error');
       setMessage('That did not go through. Try again, or email us and we will send the sample.');
       console.error('Sample capture error:', error);
+    } finally {
+      setTurnstileReset((n) => n + 1);
     }
   };
 
@@ -99,6 +111,12 @@ export default function SampleCapture() {
           {status === 'loading' ? 'Sending…' : 'Send me the 19 pages'}
         </button>
       </form>
+
+      <TurnstileWidget
+        action="sample"
+        onToken={setTurnstileToken}
+        resetSignal={turnstileReset}
+      />
 
       {message && (
         <p id="sample-message" className={styles.message} role="alert">

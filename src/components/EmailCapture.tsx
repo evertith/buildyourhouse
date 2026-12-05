@@ -3,6 +3,7 @@
 import { useState, FormEvent } from 'react';
 import styles from '@/styles/EmailCapture.module.css';
 import { trackEvent } from '@/lib/analytics';
+import TurnstileWidget, { TURNSTILE_SITE_KEY } from '@/components/TurnstileWidget';
 
 // Cloudflare Worker (workers/newsletter) backed by D1. Export the list with:
 // wrangler d1 execute buildyourhouse-newsletter --remote --command "SELECT * FROM subscribers"
@@ -27,6 +28,8 @@ export default function EmailCapture({
 }: EmailCaptureProps) {
   const [email, setEmail] = useState('');
   const [honeypot, setHoneypot] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileReset, setTurnstileReset] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [message, setMessage] = useState('');
 
@@ -50,6 +53,12 @@ export default function EmailCapture({
       return;
     }
 
+    if (!onSubmit && TURNSTILE_SITE_KEY && !turnstileToken) {
+      setStatus('error');
+      setMessage('One moment while we check your browser, then try again.');
+      return;
+    }
+
     setStatus('loading');
     setMessage('');
 
@@ -64,6 +73,7 @@ export default function EmailCapture({
             email,
             source: window.location.pathname,
             website: honeypot,
+            turnstileToken,
           }),
         });
         if (!response.ok) {
@@ -87,6 +97,9 @@ export default function EmailCapture({
       setStatus('error');
       setMessage('Something went wrong. Please try again.');
       console.error('Email submission error:', error);
+    } finally {
+      // Turnstile tokens are single-use; fetch a fresh one for any retry.
+      setTurnstileReset((n) => n + 1);
     }
   };
 
@@ -128,6 +141,12 @@ export default function EmailCapture({
               {status === 'loading' ? 'Subscribing...' : buttonText}
             </button>
           </div>
+
+          <TurnstileWidget
+            action="newsletter"
+            onToken={setTurnstileToken}
+            resetSignal={turnstileReset}
+          />
 
           {message && (
             <p

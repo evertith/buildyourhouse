@@ -2,8 +2,11 @@
  * Newsletter system for build-your-house.com.
  *
  * Public routes:
- *   POST /subscribe    { email, source?, website? }
+ *   POST /subscribe    { email, source?, website?, turnstileToken? }
  *     `website` is a honeypot: real users never fill it, bots do.
+ *     Browser signups must come from an allowed Origin, are rate-limited per
+ *     IP, and need a valid Cloudflare Turnstile token once the
+ *     TURNSTILE_SECRET_KEY secret is set (see handleSubscribe).
  *     Stores into D1 (source of truth), syncs the contact into the Resend
  *     audience, and sends a transactional email via Resend:
  *       source '/shop-sample' → delivers the 19-page sample PDF link
@@ -58,7 +61,8 @@
  * {{{RESEND_UNSUBSCRIBE_URL}}} in the footer. Resend handles broadcast
  * unsubscribes/suppression on its side; D1 keeps the acquisition log.
  *
- * Secrets (wrangler secret put): RESEND_API_KEY, UNSUB_SECRET, ADMIN_KEY.
+ * Secrets (wrangler secret put): RESEND_API_KEY, UNSUB_SECRET, ADMIN_KEY,
+ *   TURNSTILE_SECRET_KEY (optional; when set, /subscribe requires a token).
  * Vars: RESEND_AUDIENCE_ID. Bindings: DB (D1 — see schema.sql).
  */
 
@@ -741,6 +745,46 @@ async function handleFinancingLead(request, env, ctx, origin) {
 
 // ---------------------------------------------------------------- handlers
 
+// ---------------------------------------------------------------- bot guard
+
+const SUBSCRIBE_MAX_PER_HOUR = 3;
+// Per-isolate, like the estimate limiter: it stops a single-IP loop, not a
+// spread-out botnet. Turnstile is the real gate.
+const subscribeHits = new Map(); // ip -> [timestamps]
+
+function subscribeRateLimited(ip) {
+  const now = Date.now();
+  const hourAgo = now - 60 * 60 * 1000;
+  const hits = (subscribeHits.get(ip) || []).filter((t) => t > hourAgo);
+  if (hits.length >= SUBSCRIBE_MAX_PER_HOUR) return true;
+  hits.push(now);
+  subscribeHits.set(ip, hits);
+  return false;
+}
+
+/**
+ * Cloudflare Turnstile server-side check. Only called when
+ * TURNSTILE_SECRET_KEY is set, so the worker can ship before the site does.
+ */
+async function verifyTurnstile(env, token, ip) {
+  if (!token || token.length > 2048) return false;
+  const form = new FormData();
+  form.append('secret', env.TURNSTILE_SECRET_KEY);
+  form.append('response', token);
+  if (ip && ip !== 'unknown') form.append('remoteip', ip);
+  try {
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    return data.success === true;
+  } catch (err) {
+    console.error('turnstile verify failed:', err);
+    return false;
+  }
+}
+
 async function handleSubscribe(request, env, ctx, origin) {
   let payload;
   try {
@@ -763,6 +807,33 @@ async function handleSubscribe(request, env, ctx, origin) {
   const quiet = payload.quiet === true;
   const purchased = payload.purchased === true;
   const allowInsert = payload.insert !== false;
+
+  // Two kinds of caller reach this route:
+  //   1. the downloads worker's purchase sync (server to server, no Origin),
+  //      which is always quiet + purchased + source '/purchase'. That shape
+  //      sends no email and never enters the drip, so it stays open.
+  //   2. every browser form on the site. Those must come from an allowed
+  //      Origin, stay under a per-IP rate limit, and (once
+  //      TURNSTILE_SECRET_KEY is set) carry a valid Turnstile token.
+  // Dec 2026: a script posted ~30 real-looking iCloud addresses to the
+  // /newsletter form overnight with an empty honeypot, so the honeypot alone
+  // isn't enough.
+  const isPurchaseSync = quiet && purchased && source === '/purchase';
+  if (!isPurchaseSync) {
+    if (!ALLOWED_ORIGINS.has(origin)) {
+      return json({ error: 'forbidden' }, 403, origin);
+    }
+    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    if (subscribeRateLimited(ip)) {
+      return json({ error: 'too many requests' }, 429, origin);
+    }
+    if (env.TURNSTILE_SECRET_KEY) {
+      const token = typeof payload.turnstileToken === 'string' ? payload.turnstileToken : '';
+      if (!(await verifyTurnstile(env, token, ip))) {
+        return json({ error: 'verification failed' }, 400, origin);
+      }
+    }
+  }
   const now = new Date().toISOString();
 
   let isNew = false;

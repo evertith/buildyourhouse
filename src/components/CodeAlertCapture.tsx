@@ -15,6 +15,7 @@ import ImpressionSentinel from '@/components/ImpressionSentinel';
 import { FormEvent, useState } from 'react';
 import s from '@/styles/CodeAlertCapture.module.css';
 import { trackEvent } from '@/lib/analytics';
+import TurnstileWidget, { TURNSTILE_SITE_KEY } from '@/components/TurnstileWidget';
 
 const NEWSLETTER_ENDPOINT =
   process.env.NEXT_PUBLIC_NEWSLETTER_ENDPOINT ??
@@ -23,12 +24,18 @@ const NEWSLETTER_ENDPOINT =
 export default function CodeAlertCapture({ state }: { state: string }) {
   const [email, setEmail] = useState('');
   const [honeypot, setHoneypot] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileReset, setTurnstileReset] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (status === 'loading') return;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setStatus('error');
+      return;
+    }
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
       setStatus('error');
       return;
     }
@@ -40,6 +47,7 @@ export default function CodeAlertCapture({ state }: { state: string }) {
         body: JSON.stringify({
           email,
           website: honeypot,
+          turnstileToken,
           source: `${window.location.pathname}#code-alerts`,
         }),
       });
@@ -48,6 +56,8 @@ export default function CodeAlertCapture({ state }: { state: string }) {
       trackEvent('generate_lead', { method: 'code_alert' });
     } catch {
       setStatus('error');
+    } finally {
+      setTurnstileReset((n) => n + 1);
     }
   };
 
@@ -93,6 +103,11 @@ export default function CodeAlertCapture({ state }: { state: string }) {
           <button type="submit" className={s.btn} disabled={status === 'loading'}>
             {status === 'loading' ? 'Adding…' : 'Watch this state'}
           </button>
+          <TurnstileWidget
+            action="code_alert"
+            onToken={setTurnstileToken}
+            resetSignal={turnstileReset}
+          />
           {status === 'error' && (
             <p className={s.err} role="alert">
               That didn&rsquo;t send — check the address and try again.
