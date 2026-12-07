@@ -66,7 +66,7 @@ export default function CodeAlertCapture({ state }: { state: string }) {
       </div>
       {status === 'success' ? (
         <p className={s.done} role="status">
-          Watching {state} for you. We&rsquo;ll email when the rules move.
+          Almost done. Tap Confirm in the email we just sent, and we&rsquo;ll email when {state}&rsquo;s rules move.
         </p>
       ) : (
         <form className={s.form} onSubmit={submit}>

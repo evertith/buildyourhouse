@@ -72,7 +72,7 @@ export default function EmailCapture({
       }
 
       setStatus('success');
-      setMessage('Thank you for subscribing!');
+      setMessage('Almost done. Check your inbox and tap Confirm to finish subscribing.');
       setEmail('');
 
       // GA4 recommended lead-gen event; mark as a key event in GA4 admin.

@@ -62,7 +62,7 @@ export default function SampleCapture() {
       <div className={styles.done}>
         <p className={styles.doneLabel}>Sample ready — 19 pages</p>
         <p className={styles.doneCopy}>
-          Opens as a PDF. A copy is on its way to your inbox as well.
+          Opens as a PDF. Want a copy by email? Tap Confirm in the email we just sent.
         </p>
         <a className={styles.button} href={SAMPLE_PDF} target="_blank" rel="noopener">
           Open the sample PDF

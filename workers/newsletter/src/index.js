@@ -4,12 +4,18 @@
  * Public routes:
  *   POST /subscribe    { email, source?, website? }
  *     `website` is a honeypot: real users never fill it, bots do.
- *     Stores into D1 (source of truth), syncs the contact into the Resend
- *     audience, and sends a transactional email via Resend:
+ *     DOUBLE OPT-IN: a form signup stores a pending row in D1 and sends ONE
+ *     "confirm your email" message (at most one per address per 24h). Nothing
+ *     else is sent, and the address is not added to the Resend audience,
+ *     until the person clicks Confirm. This stops bots from signing up
+ *     strangers' addresses and getting our domain reported as spam.
+ *     A resubscribe of an unsubscribed address also has to confirm.
+ *   GET  /confirm?e=<email>&t=<hmac>   shows a Confirm button (GET never
+ *     confirms, so mail scanners that prefetch links can't confirm for people)
+ *   POST /confirm      (the button) marks the row confirmed, syncs the Resend
+ *     contact, and sends the onboarding email:
  *       source '/shop-sample' → delivers the 19-page sample PDF link
  *       anything else         → short welcome note
- *     Idempotent on email; a resubscribe clears unsubscribed_at and
- *     reactivates the Resend contact, but never re-sends the welcome.
  *   POST /estimate     { email, website?, calculator, calculatorName, hero,
  *                        cost, inputs[], lines[], sourcePath? }
  *     The calculator tear-off: subscribes like /subscribe (welcome email
@@ -31,14 +37,16 @@
  *     small confirmation page.
  *
  * POST /subscribe also accepts (used by the downloads worker on purchases):
- *   quiet: true      — store/sync only, send no onboarding email
+ *   quiet: true      — store/sync only, send no onboarding email; a quiet
+ *                      purchase signup counts as confirmed (the buyer ticked
+ *                      Stripe's consent box)
  *   purchased: true  — stamp purchased_at (exits the drip sequence)
  *   insert: false    — only update an existing row, never create one
  *                      (buyers who didn't tick the consent box are marked
  *                      purchased if already subscribed, but never added)
  *
  * DRIP SEQUENCE: a daily cron (see wrangler.jsonc triggers) sends one
- * follow-up per branch at day 3 — '/shop-sample' signups get the sample
+ * follow-up per branch at day 3 after confirming (confirmed rows only) — '/shop-sample' signups get the sample
  * follow-up; framing-calculator signups get the StudTally takeoff email;
  * state-guide signups whose kit is live get the permit-mistakes email with
  * that state's kit; everyone else gets the permit-mistakes email (with an NC kit
@@ -149,6 +157,18 @@ async function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
+// Confirm tokens sign a different message from unsubscribe tokens, so one
+// can never be used as the other.
+async function confirmToken(env, email) {
+  return hmacHex(env.UNSUB_SECRET, `confirm:${email}`);
+}
+
+async function confirmUrl(env, requestUrl, email) {
+  const token = await confirmToken(env, email);
+  const base = new URL(requestUrl).origin;
+  return `${base}/confirm?e=${encodeURIComponent(email)}&t=${token}`;
+}
+
 async function unsubscribeUrl(env, requestUrl, email) {
   const token = await hmacHex(env.UNSUB_SECRET, email);
   const base = new URL(requestUrl).origin;
@@ -255,6 +275,55 @@ ${f.text}`,
 <p>Seth<br>Build Your House<br><a href="${SITE}">build-your-house.com</a></p>
 ${f.html}`,
   };
+}
+
+function confirmEmail(link, source) {
+  const what =
+    source === '/shop-sample'
+      ? 'Confirm your email and I’ll send the 19 sample pages from the Job Site Binder to your inbox.'
+      : 'Confirm your email to get occasional owner-builder guides and tools from Build Your House.';
+  return {
+    subject: 'Confirm your email for Build Your House',
+    text: `Hi,
+
+Someone, hopefully you, entered this address at build-your-house.com. ${what}
+
+Confirm: ${link}
+
+If this wasn't you, ignore this email. You won't hear from us again.
+
+Seth
+Build Your House
+${SITE}`,
+    html: `<p>Hi,</p>
+<p>Someone, hopefully you, entered this address at <a href="${SITE}">build-your-house.com</a>. ${what}</p>
+<p><a href="${link}" style="display:inline-block;padding:10px 18px;background:#c75a22;color:#fff;text-decoration:none;border-radius:4px"><strong>Confirm my email</strong></a></p>
+<p style="color:#666">If this wasn't you, ignore this email. You won't hear from us again.</p>
+<p>Seth<br>Build Your House<br><a href="${SITE}">build-your-house.com</a></p>`,
+  };
+}
+
+// One confirmation email per address per day, however many times the form is
+// submitted with it.
+const CONFIRM_RESEND_MS = 24 * 3600 * 1000;
+
+async function sendConfirmEmail(env, requestUrl, email, source) {
+  const link = await confirmUrl(env, requestUrl, email);
+  const msg = confirmEmail(link, source);
+  // Marketing sender: if a stranger's address does get one of these and they
+  // mark it spam, the hit lands on the news domain, not on order delivery.
+  // No List-Unsubscribe: there is no list membership yet to leave.
+  await resend(env, '/emails', {
+    method: 'POST',
+    body: {
+      from: marketingFrom(env),
+      to: [email],
+      reply_to: REPLY_TO,
+      subject: msg.subject,
+      text: msg.text,
+      html: msg.html,
+    },
+  });
 }
 
 async function sendOnboardEmail(env, requestUrl, email, source) {
@@ -423,7 +492,7 @@ async function handleEstimate(request, env, ctx, origin) {
     ).bind(email).first();
     if (!existing) {
       await env.DB.prepare(
-        'INSERT INTO subscribers (email, source, created_at) VALUES (?1, ?2, ?3)'
+        'INSERT INTO subscribers (email, source, created_at, confirmed_at) VALUES (?1, ?2, ?3, ?3)'
       ).bind(email, source, now).run();
     } else if (existing.unsubscribed_at) {
       await env.DB.prepare(
@@ -562,7 +631,7 @@ async function handleSiteplan(request, env, ctx, origin) {
     ).bind(email).first();
     if (!existing) {
       await env.DB.prepare(
-        'INSERT INTO subscribers (email, source, created_at) VALUES (?1, ?2, ?3)'
+        'INSERT INTO subscribers (email, source, created_at, confirmed_at) VALUES (?1, ?2, ?3, ?3)'
       ).bind(email, source, now).run();
     } else if (existing.unsubscribed_at) {
       await env.DB.prepare(
@@ -723,7 +792,7 @@ async function handleFinancingLead(request, env, ctx, origin) {
       ).bind(email).first();
       if (!existing) {
         await env.DB.prepare(
-          'INSERT INTO subscribers (email, source, created_at) VALUES (?1, ?2, ?3)'
+          'INSERT INTO subscribers (email, source, created_at, confirmed_at) VALUES (?1, ?2, ?3, ?3)'
         ).bind(email, source, now).run();
       } else if (existing.unsubscribed_at) {
         await env.DB.prepare(
@@ -765,33 +834,58 @@ async function handleSubscribe(request, env, ctx, origin) {
   const allowInsert = payload.insert !== false;
   const now = new Date().toISOString();
 
-  let isNew = false;
-  let wasUnsubscribed = false;
+  // Purchase syncs (quiet) are the downloads worker acting on a Stripe
+  // checkout; everything else is a public form and must be confirmed.
+  const confirmedNow = quiet && purchased && allowInsert;
+
+  let existing;
+  let sendConfirm = false;
+  let sendSampleAgain = false;
   try {
-    const existing = await env.DB.prepare(
-      'SELECT unsubscribed_at FROM subscribers WHERE email = ?1'
+    existing = await env.DB.prepare(
+      'SELECT unsubscribed_at, confirmed_at, confirm_sent_at FROM subscribers WHERE email = ?1'
     ).bind(email).first();
     if (!existing) {
       if (!allowInsert) {
         // Purchase without list consent from a non-subscriber: nothing to do.
         return json({ ok: true }, 200, origin);
       }
-      isNew = true;
       await env.DB.prepare(
-        'INSERT INTO subscribers (email, source, created_at, purchased_at) VALUES (?1, ?2, ?3, ?4)'
-      ).bind(email, source, now, purchased ? now : null).run();
+        'INSERT INTO subscribers (email, source, created_at, purchased_at, confirmed_at) VALUES (?1, ?2, ?3, ?4, ?5)'
+      ).bind(email, source, now, purchased ? now : null, confirmedNow ? now : null).run();
+      sendConfirm = !quiet;
     } else {
-      if (existing.unsubscribed_at && allowInsert) {
-        wasUnsubscribed = true;
-        await env.DB.prepare(
-          'UPDATE subscribers SET unsubscribed_at = NULL WHERE email = ?1'
-        ).bind(email).run();
-      }
       if (purchased) {
         await env.DB.prepare(
           'UPDATE subscribers SET purchased_at = COALESCE(purchased_at, ?1) WHERE email = ?2'
         ).bind(now, email).run();
       }
+      if (confirmedNow && (!existing.confirmed_at || existing.unsubscribed_at)) {
+        // A buyer who opted in at checkout: confirmed by the checkout itself.
+        await env.DB.prepare(
+          'UPDATE subscribers SET confirmed_at = COALESCE(confirmed_at, ?1), unsubscribed_at = NULL WHERE email = ?2'
+        ).bind(now, email).run();
+      } else if (!quiet && allowInsert) {
+        if (existing.unsubscribed_at || !existing.confirmed_at) {
+          // Pending, or coming back after unsubscribing: they confirm again.
+          // unsubscribed_at stays set until they do.
+          const lastSent = existing.confirm_sent_at ? Date.parse(existing.confirm_sent_at) : 0;
+          sendConfirm = Date.now() - lastSent > CONFIRM_RESEND_MS;
+          if (source) {
+            await env.DB.prepare(
+              'UPDATE subscribers SET source = ?1 WHERE email = ?2'
+            ).bind(source, email).run();
+          }
+        } else if (source === '/shop-sample') {
+          // Confirmed, active subscriber asking for the sample: they asked for it.
+          sendSampleAgain = true;
+        }
+      }
+    }
+    if (sendConfirm) {
+      await env.DB.prepare(
+        'UPDATE subscribers SET confirm_sent_at = ?1 WHERE email = ?2'
+      ).bind(now, email).run();
     }
   } catch (err) {
     console.error('subscribe upsert failed:', err);
@@ -800,23 +894,18 @@ async function handleSubscribe(request, env, ctx, origin) {
 
   // Post-storage work never blocks the response (or the user's success state).
   ctx.waitUntil((async () => {
-    if (allowInsert) {
+    if (confirmedNow) {
       try {
         await upsertContact(env, email, false);
       } catch (err) {
         console.error('resend contact sync failed:', err);
       }
     }
-    // Sample requests always deliver the PDF (even to an existing subscriber —
-    // they asked for it). The welcome goes only to genuinely new signups.
-    // `quiet` (purchase-driven syncs) sends nothing: the buyer already has a
-    // fulfillment email in their inbox.
-    if (!quiet && (source === '/shop-sample' || isNew || wasUnsubscribed)) {
-      try {
-        await sendOnboardEmail(env, request.url, email, source);
-      } catch (err) {
-        console.error('onboard email failed:', err);
-      }
+    try {
+      if (sendConfirm) await sendConfirmEmail(env, request.url, email, source);
+      else if (sendSampleAgain) await sendOnboardEmail(env, request.url, email, source);
+    } catch (err) {
+      console.error('subscribe email failed:', err);
     }
   })());
 
@@ -1027,10 +1116,13 @@ function dripEmailFor(step, unsubUrl, source) {
 async function runDigest(env) {
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
-  const [signups, sends, unsubs, purchases] = await Promise.all([
+  const [signups, pending, sends, unsubs, purchases] = await Promise.all([
     env.DB.prepare(
-      'SELECT email, source, created_at FROM subscribers WHERE created_at > ?1 ORDER BY created_at'
+      'SELECT email, source, confirmed_at AS created_at FROM subscribers WHERE confirmed_at > ?1 ORDER BY confirmed_at'
     ).bind(since).all(),
+    env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM subscribers WHERE confirmed_at IS NULL AND created_at > ?1'
+    ).bind(since).first(),
     env.DB.prepare(
       'SELECT email, step, sent_at FROM sequence_sends WHERE sent_at > ?1 ORDER BY sent_at'
     ).bind(since).all(),
@@ -1046,16 +1138,21 @@ async function runDigest(env) {
   const nSend = sends.results.length;
   const nUnsub = unsubs.results.length;
   const nBuy = purchases.results.length;
-  if (nSign + nSend + nUnsub + nBuy === 0) {
+  const nPending = pending?.n || 0;
+  if (nSign + nSend + nUnsub + nBuy + nPending === 0) {
     return { sent: false, reason: 'no activity in the last 24h' };
   }
 
   const lines = [];
   if (nSign) {
-    lines.push(`NEW SIGNUPS (${nSign})`);
+    lines.push(`NEW CONFIRMED SIGNUPS (${nSign})`);
     for (const r of signups.results) {
       lines.push(`  ${r.email}  ·  ${r.source || '(no source)'}  ·  ${r.created_at.slice(0, 16)}Z`);
     }
+    lines.push('');
+  }
+  if (nPending) {
+    lines.push(`SIGNED UP BUT NOT CONFIRMED YET (${nPending}) — a spike here is bots, and they got one confirm email only`);
     lines.push('');
   }
   if (nSend) {
@@ -1083,6 +1180,7 @@ async function runDigest(env) {
 
   const summaryBits = [];
   if (nSign) summaryBits.push(`${nSign} signup${nSign > 1 ? 's' : ''}`);
+  if (nPending) summaryBits.push(`${nPending} unconfirmed`);
   if (nSend) summaryBits.push(`${nSend} drip send${nSend > 1 ? 's' : ''}`);
   if (nBuy) summaryBits.push(`${nBuy} purchase exit${nBuy > 1 ? 's' : ''}`);
   if (nUnsub) summaryBits.push(`${nUnsub} unsubscribe${nUnsub > 1 ? 's' : ''}`);
@@ -1112,7 +1210,8 @@ async function runSequence(env, workerOrigin) {
   const { results } = await env.DB.prepare(
     `SELECT email, source FROM subscribers
      WHERE unsubscribed_at IS NULL AND purchased_at IS NULL
-       AND created_at <= ?1 AND created_at > ?2`
+       AND confirmed_at IS NOT NULL
+       AND confirmed_at <= ?1 AND confirmed_at > ?2`
   ).bind(minCutoff, maxCutoff).all();
 
   const report = { eligible: results.length, sent: [], skipped: 0, errors: [] };
@@ -1149,6 +1248,90 @@ async function runSequence(env, workerOrigin) {
     }
   }
   return report;
+}
+
+function simplePage(title, body) {
+  return new Response(
+    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:system-ui,sans-serif;max-width:480px;margin:80px auto;padding:0 20px;color:#232019"><h2 style="margin-bottom:8px">${title}</h2>${body}<p style="margin-top:32px"><a href="${SITE}" style="color:#c75a22">build-your-house.com</a></p></body>`,
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
+}
+
+async function readConfirmParams(request) {
+  const url = new URL(request.url);
+  let email = url.searchParams.get('e') || '';
+  let token = url.searchParams.get('t') || '';
+  if (request.method === 'POST') {
+    const form = await request.formData().catch(() => null);
+    if (form) {
+      email = String(form.get('e') || email);
+      token = String(form.get('t') || token);
+    }
+  }
+  return { email: email.trim().toLowerCase(), token };
+}
+
+async function handleConfirm(request, env, ctx) {
+  const { email, token } = await readConfirmParams(request);
+  const bad = simplePage(
+    'That link doesn’t look right',
+    '<p style="color:#555;line-height:1.5">Use the button in the confirmation email, or sign up again on the site and a fresh one will arrive.</p>'
+  );
+  if (!email || email.length > MAX_EMAIL_LENGTH || !EMAIL_RE.test(email) || !token) return bad;
+  if (!(await constantTimeEqual(token, await confirmToken(env, email)))) return bad;
+
+  const safeEmail = escapeHtml(email);
+  if (request.method === 'GET') {
+    // Show a button instead of confirming: link scanners open GET links.
+    return simplePage(
+      'Confirm your email',
+      `<p style="color:#555;line-height:1.5">Confirm <strong>${safeEmail}</strong> for Build Your House emails.</p>
+<form method="POST" action="/confirm"><input type="hidden" name="e" value="${safeEmail}"><input type="hidden" name="t" value="${escapeHtml(token)}"><button type="submit" style="padding:10px 18px;background:#c75a22;color:#fff;border:0;border-radius:4px;font-size:16px;cursor:pointer">Confirm</button></form>`
+    );
+  }
+
+  let row;
+  try {
+    row = await env.DB.prepare(
+      'SELECT source, confirmed_at, unsubscribed_at FROM subscribers WHERE email = ?1'
+    ).bind(email).first();
+  } catch (err) {
+    console.error('confirm lookup failed:', err);
+    return simplePage('Something went wrong', '<p style="color:#555">Try the button again in a minute.</p>');
+  }
+  if (!row) return bad;
+
+  const alreadyActive = row.confirmed_at && !row.unsubscribed_at;
+  if (!alreadyActive) {
+    try {
+      await env.DB.prepare(
+        'UPDATE subscribers SET confirmed_at = ?1, unsubscribed_at = NULL WHERE email = ?2'
+      ).bind(new Date().toISOString(), email).run();
+    } catch (err) {
+      console.error('confirm update failed:', err);
+      return simplePage('Something went wrong', '<p style="color:#555">Try the button again in a minute.</p>');
+    }
+    ctx.waitUntil((async () => {
+      try {
+        await upsertContact(env, email, false);
+      } catch (err) {
+        console.error('resend contact sync failed:', err);
+      }
+      try {
+        await sendOnboardEmail(env, request.url, email, row.source);
+      } catch (err) {
+        console.error('onboard email failed:', err);
+      }
+    })());
+  }
+
+  const sampleLink = row.source === '/shop-sample'
+    ? `<p><a href="${SAMPLE_URL}" style="color:#c75a22"><strong>Open the 19 sample pages (PDF)</strong></a></p>`
+    : '';
+  return simplePage(
+    'You’re confirmed',
+    `<p style="color:#555;line-height:1.5">Thanks. ${row.source === '/shop-sample' ? 'Your sample pages are on their way to your inbox.' : 'A welcome email is on its way to your inbox.'}</p>${sampleLink}`
+  );
 }
 
 async function handleUnsubscribe(request, env) {
@@ -1195,7 +1378,7 @@ async function isAuthorized(request, env) {
 async function handleAdminSubscribers(request, env, origin) {
   const url = new URL(request.url);
   const { results } = await env.DB.prepare(
-    'SELECT email, source, created_at, unsubscribed_at, purchased_at FROM subscribers ORDER BY created_at DESC'
+    'SELECT email, source, created_at, confirmed_at, unsubscribed_at, purchased_at FROM subscribers ORDER BY created_at DESC'
   ).all();
 
   if (url.searchParams.get('format') === 'csv') {
@@ -1290,6 +1473,9 @@ export default {
       }
       if (request.method === 'POST' && url.pathname === '/financing-lead') {
         return await handleFinancingLead(request, env, ctx, origin);
+      }
+      if ((request.method === 'GET' || request.method === 'POST') && url.pathname === '/confirm') {
+        return await handleConfirm(request, env, ctx);
       }
       if (request.method === 'GET' && url.pathname === '/unsubscribe') {
         return await handleUnsubscribe(request, env);
